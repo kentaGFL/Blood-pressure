@@ -28,7 +28,7 @@ dialog{border:0;border-radius:16px;padding:16px;width:min(92vw,440px)}small{colo
 </style>
 </head>
 <body>
-<header><h1>血圧手帳 claude 版</h1><div class="row" style="flex:none"><button class="btn sub sm" id="bExp">CSV保存</button><button class="btn sub sm" id="bSet">設定</button></div></header>
+<header><h1>血圧手帳</h1><div class="row" style="flex:none"><button class="btn sub sm" id="bExp">CSV保存</button><button class="btn sub sm" id="bSet">設定</button></div></header>
 <main>
 <div class="card">
   <div class="row">
@@ -53,7 +53,9 @@ dialog{border:0;border-radius:16px;padding:16px;width:min(92vw,440px)}small{colo
 
 <dialog id="dlg">
   <h3 style="margin-top:0">設定</h3>
-  <label class="f">Gemini APIキー(写真の自動読み取り用)</label><input id="key" type="password" autocomplete="off">
+  <label class="f">読み取りに使うAI</label>
+  <select id="prov" style="width:100%;padding:10px;border:1px solid #cbd5e1;border-radius:10px;font-size:16px"><option value="gemini">Gemini</option><option value="or">OpenRouter</option></select>
+  <label class="f" style="margin-top:8px">APIキー</label><input id="key" type="password" autocomplete="off">
   <label class="f" style="margin-top:8px">モデル名</label><input id="model">
   <small>キーはこの端末にのみ保存されます。未設定でも手入力で記録できます。</small>
   <div class="row" style="margin-top:12px"><button class="btn sub" id="bImp">CSVを読み込み</button><button class="btn" id="bClose">保存</button></div>
@@ -108,15 +110,28 @@ function toJpegBase64(file,max=1280){
     im.onerror=rej;im.src=u;
   });
 }
+const PROV={gemini:{k:'gemini_key',m:'gemini_model',d:'gemini-2.5-flash'},or:{k:'or_key',m:'or_model',d:'openrouter/free'}};
+const PROMPT='オムロン血圧計の液晶画面の写真です。表示されている最高血圧(sys)、最低血圧(dia)、脈拍(pulse)を読み取ってください。7セグメント表示で、点灯していない薄い影の数字は無視し、はっきり表示されている数字だけを読むこと。読み取れない項目はnullにすること。';
 async function readWithAI(file){
-  const key=localStorage.getItem('gemini_key'),model=localStorage.getItem('gemini_model')||'gemini-2.5-flash';
+  const pv=localStorage.getItem('ai_provider')||'gemini',P=PROV[pv];
+  const key=localStorage.getItem(P.k),model=localStorage.getItem(P.m)||P.d;
   if(!key)throw new Error('NOKEY');
   const data=await toJpegBase64(file);
+  if(pv==='or'){
+    const r=await fetch('https://openrouter.ai/api/v1/chat/completions',{method:'POST',
+      headers:{'Content-Type':'application/json','Authorization':'Bearer '+key},
+      body:JSON.stringify({model,temperature:0,messages:[{role:'user',content:[
+        {type:'text',text:PROMPT+' 回答はJSONのみ。例: {"sys":120,"dia":80,"pulse":65}'},
+        {type:'image_url',image_url:{url:'data:image/jpeg;base64,'+data}}]}]})});
+    const j=await r.json();
+    if(!r.ok)throw new Error(j.error?.message||('HTTP '+r.status));
+    const m=(j.choices?.[0]?.message?.content||'').match(/\{[\s\S]*?\}/);
+    if(!m)throw new Error('AIの返答を解釈できませんでした');
+    return JSON.parse(m[0]);
+  }
   const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,{
     method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':key},
-    body:JSON.stringify({contents:[{parts:[
-      {text:'オムロン血圧計の液晶画面の写真です。表示されている最高血圧(sys)、最低血圧(dia)、脈拍(pulse)を読み取ってください。7セグメント表示で、点灯していない薄い影の数字は無視し、はっきり表示されている数字だけを読むこと。読み取れない項目はnullにすること。'},
-      {inlineData:{mimeType:'image/jpeg',data}}]}],
+    body:JSON.stringify({contents:[{parts:[{text:PROMPT},{inlineData:{mimeType:'image/jpeg',data}}]}],
       generationConfig:{responseMimeType:'application/json',responseSchema:{type:'OBJECT',
         properties:{sys:{type:'INTEGER',nullable:true},dia:{type:'INTEGER',nullable:true},pulse:{type:'INTEGER',nullable:true}}}}})
   });
@@ -189,8 +204,12 @@ $('fCsv').onchange=async e=>{
   save();render();$('dlg').close();alert(n+'件を読み込みました。')};
 
 /* ---------- 設定 ---------- */
-$('bSet').onclick=()=>{$('key').value=localStorage.getItem('gemini_key')||'';$('model').value=localStorage.getItem('gemini_model')||'gemini-2.5-flash';$('dlg').showModal()};
-$('bClose').onclick=()=>{localStorage.setItem('gemini_key',$('key').value.trim());localStorage.setItem('gemini_model',$('model').value.trim()||'gemini-2.5-flash');$('dlg').close()};
+const loadProv=()=>{const P=PROV[$('prov').value];$('key').value=localStorage.getItem(P.k)||'';$('model').value=localStorage.getItem(P.m)||P.d};
+const saveProv=()=>{const P=PROV[$('prov').value];localStorage.setItem(P.k,$('key').value.trim());localStorage.setItem(P.m,$('model').value.trim()||P.d)};
+let curProv='gemini';
+$('prov').onchange=()=>{const n=$('prov').value;$('prov').value=curProv;saveProv();$('prov').value=curProv=n;loadProv()};
+$('bSet').onclick=()=>{$('prov').value=curProv=localStorage.getItem('ai_provider')||'gemini';loadProv();$('dlg').showModal()};
+$('bClose').onclick=()=>{saveProv();localStorage.setItem('ai_provider',$('prov').value);$('dlg').close()};
 
 setNow();render();
 if(navigator.storage?.persist)navigator.storage.persist();
