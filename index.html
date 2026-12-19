@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#0ea5e9">
 <link rel="manifest" href="manifest.json">
 <link rel="icon" href="icon-192.png">
-<title>血圧手帳 OPENROUTER　API</title>
+<title>血圧手帳 Google API</title>
 <style>
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,"Noto Sans JP",sans-serif;background:#f1f5f9;color:#0f172a;padding-bottom:40px}
 header{background:#fff;border-bottom:1px solid #e2e8f0;padding:12px 16px;display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:5}
@@ -28,7 +28,7 @@ dialog{border:0;border-radius:16px;padding:16px;width:min(92vw,440px)}small{colo
 </style>
 </head>
 <body>
-<header><h1>血圧手帳OPENROUTER　API</h1><div class="row" style="flex:none"><button class="btn sub sm" id="bExp">CSV保存</button><button class="btn sub sm" id="bSet">設定</button></div></header>
+<header><h1>血圧手帳 Google API</h1><div class="row" style="flex:none"><button class="btn sub sm" id="bExp">CSV保存</button><button class="btn sub sm" id="bSet">設定</button></div></header>
 <main>
 <div class="card">
   <div class="row">
@@ -54,7 +54,11 @@ dialog{border:0;border-radius:16px;padding:16px;width:min(92vw,440px)}small{colo
 <dialog id="dlg">
   <h3 style="margin-top:0">設定</h3>
   <label class="f">読み取りに使うAI</label>
-  <select id="prov" style="width:100%;padding:10px;border:1px solid #cbd5e1;border-radius:10px;font-size:16px"><option value="gemini">Gemini</option><option value="or">OpenRouter</option></select>
+  <select id="prov" style="width:100%;padding:10px;border:1px solid #cbd5e1;border-radius:10px;font-size:16px">
+    <option value="gemini">Gemini</option>
+    <option value="or">OpenRouter</option>
+    <option value="vision">Cloud Vision API</option>
+  </select>
   <label class="f" style="margin-top:8px">APIキー</label><input id="key" type="password" autocomplete="off">
   <label class="f" style="margin-top:8px">モデル名</label><input id="model">
   <small>キーはこの端末にのみ保存されます。未設定でも手入力で記録できます。</small>
@@ -100,7 +104,7 @@ async function photoDate(file){
   return{d:`${x.getFullYear()}-${p2(x.getMonth()+1)}-${p2(x.getDate())}`,t:`${p2(x.getHours())}:${p2(x.getMinutes())}`};
 }
 
-/* ---------- 画像 → Gemini ---------- */
+/* ---------- 画像 → AI / OCR ---------- */
 function toJpegBase64(file,max=1280){
   return new Promise((res,rej)=>{
     const u=URL.createObjectURL(file),im=new Image();
@@ -110,13 +114,32 @@ function toJpegBase64(file,max=1280){
     im.onerror=rej;im.src=u;
   });
 }
-const PROV={gemini:{k:'gemini_key',m:'gemini_model',d:'gemini-2.5-flash'},or:{k:'or_key',m:'or_model',d:'openrouter/free'}};
+const PROV={
+  gemini:{k:'gemini_key',m:'gemini_model',d:'gemini-2.5-flash'},
+  or:{k:'or_key',m:'or_model',d:'openrouter/free'},
+  vision:{k:'vision_key',m:'vision_model',d:'DOCUMENT_TEXT_DETECTION'}
+};
 const PROMPT='オムロン血圧計の液晶画面の写真です。表示されている最高血圧(sys)、最低血圧(dia)、脈拍(pulse)を読み取ってください。7セグメント表示で、点灯していない薄い影の数字は無視し、はっきり表示されている数字だけを読むこと。読み取れない項目はnullにすること。';
 async function readWithAI(file){
   const pv=localStorage.getItem('ai_provider')||'gemini',P=PROV[pv];
   const key=localStorage.getItem(P.k),model=localStorage.getItem(P.m)||P.d;
   if(!key)throw new Error('NOKEY');
   const data=await toJpegBase64(file);
+  if(pv==='vision'){
+    const r=await fetch(`https://vision.googleapis.com/v1/images:annotate?key=${encodeURIComponent(key)}`,{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({requests:[{
+        image:{content:data},
+        features:[{type:model||'DOCUMENT_TEXT_DETECTION'}]
+      }]})
+    });
+    const j=await r.json();
+    if(!r.ok)throw new Error(j.error?.message||('HTTP '+r.status));
+    const text=j.responses?.[0]?.fullTextAnnotation?.text||'';
+    const nums=(text.match(/\b\d{2,3}\b/g)||[]).map(Number).filter(n=>n>=30&&n<=260);
+    return {sys:nums[0]??null,dia:nums[1]??null,pulse:nums[2]??null};
+  }
   if(pv==='or'){
     const r=await fetch('https://openrouter.ai/api/v1/chat/completions',{method:'POST',
       headers:{'Content-Type':'application/json','Authorization':'Bearer '+key},
