@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#0ea5e9">
 <link rel="manifest" href="manifest.json">
 <link rel="icon" href="icon-192.png">
-<title>血圧手帳 Google API 12/19 </title>
+<title>血圧手帳 Google API 12/19</title>
 <style>
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,"Noto Sans JP",sans-serif;background:#f1f5f9;color:#0f172a;padding-bottom:40px}
 header{background:#fff;border-bottom:1px solid #e2e8f0;padding:12px 16px;display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:5}
@@ -25,6 +25,11 @@ input{width:100%;padding:10px;border:1px solid #cbd5e1;border-radius:10px;font-s
 .ok{background:#dcfce7;color:#166534}.warn{background:#fef3c7;color:#92400e}.err{background:#fee2e2;color:#991b1b}
 img#pv{width:100%;max-height:200px;object-fit:contain;border-radius:10px;background:#000;display:none;margin-bottom:8px}
 dialog{border:0;border-radius:16px;padding:16px;width:min(92vw,440px)}small{color:#64748b}
+
+/* クロップ用ダイアログ */
+dialog#cropDlg{width:min(96vw,480px);padding:12px;border-radius:16px}
+#cropWrap{position:relative;width:100%;background:#000;border-radius:10px;overflow:hidden;touch-action:none;user-select:none}
+#cropCanvas{display:block;width:100%;height:auto;cursor:crosshair}
 </style>
 </head>
 <body>
@@ -66,6 +71,17 @@ dialog{border:0;border-radius:16px;padding:16px;width:min(92vw,440px)}small{colo
   <input type="file" accept=".csv,text/csv" id="fCsv" hidden>
 </dialog>
 
+<dialog id="cropDlg">
+  <h3 style="margin:0 0 8px">液晶部分をドラッグして囲む</h3>
+  <div id="cropWrap"><canvas id="cropCanvas"></canvas></div>
+  <small style="display:block;margin:6px 0">数字だけが大きく入るように四角く囲んでください。</small>
+  <div class="row" style="margin-top:8px">
+    <button class="btn sub" id="bCropCancel">キャンセル</button>
+    <button class="btn sub" id="bCropAll">全体を送る</button>
+    <button class="btn" id="bCropOk">切り抜いて読取</button>
+  </div>
+</dialog>
+
 <script>
 const $=id=>document.getElementById(id),KEY='bp_records_v1';
 let recs=[];
@@ -104,27 +120,31 @@ async function photoDate(file){
   return{d:`${x.getFullYear()}-${p2(x.getMonth()+1)}-${p2(x.getDate())}`,t:`${p2(x.getHours())}:${p2(x.getMinutes())}`};
 }
 
-/* ---------- 画像 → AI / OCR ---------- */
-function toJpegBase64(file,max=1280){
-  return new Promise((res,rej)=>{
-    const u=URL.createObjectURL(file),im=new Image();
-    im.onload=()=>{const s=Math.min(1,max/Math.max(im.width,im.height)),c=document.createElement('canvas');
-      c.width=im.width*s;c.height=im.height*s;c.getContext('2d').drawImage(im,0,0,c.width,c.height);
-      URL.revokeObjectURL(u);res(c.toDataURL('image/jpeg',.9).split(',')[1])};
-    im.onerror=rej;im.src=u;
-  });
-}
+/* ---------- AI / OCR 設定 ---------- */
 const PROV={
-  gemini:{k:'gemini_key',m:'gemini_model',d:'gemini-3.5-flash-lite'},
+  gemini:{k:'gemini_key',m:'gemini_model',d:'gemini-2.5-flash'},
   or:{k:'or_key',m:'or_model',d:'openrouter/free'},
   vision:{k:'vision_key',m:'vision_model',d:'DOCUMENT_TEXT_DETECTION'}
 };
-const PROMPT='オムロン血圧計の液晶画面の写真です。表示されている最高血圧(sys)、最低血圧(dia)、脈拍(pulse)を読み取ってください。7セグメント表示で、点灯していない薄い影の数字は無視し、はっきり表示されている数字だけを読むこと。読み取れない項目はnullにすること。';
-async function readWithAI(file){
+const PROMPT=`オムロン血圧計の液晶画面の写真です。
+画面に表示されている数値を以下の位置・ルールで正確に読み取ってください。
+
+【読み取りルール】
+- 上段（一番大きい文字）: 最高血圧 (sys) / 通常 70〜250 程度
+- 中段（2番目に大きい文字）: 最低血圧 (dia) / 通常 40〜150 程度（必ず sys より小さい）
+- 下段（一番小さい文字）: 脈拍 (pulse) / 通常 40〜150 程度
+- 7セグメント液晶特有の「点灯していない薄い影（ゴースト）」は絶対に無視し、濃くハッキリ点灯している数字だけを読むこと。
+- 8と0、8と6、8と3、5と6、1と7の誤読に特に注意すること。
+- 時刻（例: 07:30）や日付（例: 12/20）の数字と絶対に混同しないこと。
+- 読み取れない項目は null にすること。
+
+まず layout_note に「上段・中段・下段に見えた数字」を簡潔に書き、その後に各数値を確定してください。`;
+
+async function readWithAI(base64Data){
   const pv=localStorage.getItem('ai_provider')||'gemini',P=PROV[pv];
   const key=localStorage.getItem(P.k),model=localStorage.getItem(P.m)||P.d;
   if(!key)throw new Error('NOKEY');
-  const data=await toJpegBase64(file);
+  const data=base64Data;
   if(pv==='vision'){
     const r=await fetch(`https://vision.googleapis.com/v1/images:annotate?key=${encodeURIComponent(key)}`,{
       method:'POST',
@@ -144,7 +164,7 @@ async function readWithAI(file){
     const r=await fetch('https://openrouter.ai/api/v1/chat/completions',{method:'POST',
       headers:{'Content-Type':'application/json','Authorization':'Bearer '+key},
       body:JSON.stringify({model,temperature:0,messages:[{role:'user',content:[
-        {type:'text',text:PROMPT+' 回答はJSONのみ。例: {"sys":120,"dia":80,"pulse":65}'},
+        {type:'text',text:PROMPT+' 回答はJSONのみ。例: {"layout_note":"上120 中80 下65","sys":120,"dia":80,"pulse":65}'},
         {type:'image_url',image_url:{url:'data:image/jpeg;base64,'+data}}]}]})});
     const j=await r.json();
     if(!r.ok)throw new Error(j.error?.message||('HTTP '+r.status));
@@ -153,29 +173,149 @@ async function readWithAI(file){
     return JSON.parse(m[0]);
   }
   const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,{
-    method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':key},
-    body:JSON.stringify({contents:[{parts:[{text:PROMPT},{inlineData:{mimeType:'image/jpeg',data}}]}],
-      generationConfig:{responseMimeType:'application/json',responseSchema:{type:'OBJECT',
-        properties:{sys:{type:'INTEGER',nullable:true},dia:{type:'INTEGER',nullable:true},pulse:{type:'INTEGER',nullable:true}}}}})
+    method:'POST',
+    headers:{'Content-Type':'application/json','x-goog-api-key':key},
+    body:JSON.stringify({
+      contents:[{
+        parts:[
+          {text:PROMPT},
+          {inlineData:{mimeType:'image/jpeg',data}}
+        ]
+      }],
+      generationConfig:{
+        temperature:0,
+        responseMimeType:'application/json',
+        responseSchema:{
+          type:'OBJECT',
+          properties:{
+            layout_note:{type:'STRING'},
+            sys:{type:'INTEGER',nullable:true},
+            dia:{type:'INTEGER',nullable:true},
+            pulse:{type:'INTEGER',nullable:true}
+          },
+          required:['layout_note','sys','dia','pulse']
+        }
+      }
+    })
   });
   const j=await r.json();
   if(!r.ok)throw new Error(j.error?.message||('HTTP '+r.status));
   return JSON.parse(j.candidates[0].content.parts[0].text);
 }
 
-async function onPhoto(file){
-  if(!file)return;
-  const pv=$('pv');pv.src=URL.createObjectURL(file);pv.style.display='block';
-  const dt=await photoDate(file);$('d').value=dt.d;$('t').value=dt.t;
+/* ---------- 画像クロップ（指・マウスで範囲選択） ---------- */
+let cropImg=null,cropRect=null,dragStart=null;
+
+function drawCrop(){
+  const c=$('cropCanvas'),ctx=c.getContext('2d');
+  ctx.clearRect(0,0,c.width,c.height);
+  ctx.drawImage(cropImg,0,0,c.width,c.height);
+  if(!cropRect||cropRect.w<5||cropRect.h<5)return;
+
+  ctx.fillStyle='rgba(0,0,0,0.55)';
+  ctx.fillRect(0,0,c.width,c.height);
+
+  const {x,y,w,h}=cropRect;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(x,y,w,h);
+  ctx.clip();
+  ctx.drawImage(cropImg,0,0,c.width,c.height);
+  ctx.restore();
+
+  ctx.strokeStyle='#0ea5e9';
+  ctx.lineWidth=Math.max(3,c.width/150);
+  ctx.strokeRect(x,y,w,h);
+}
+
+function getCanvasPos(e){
+  const c=$('cropCanvas'),r=c.getBoundingClientRect();
+  return{
+    x:(e.clientX-r.left)*(c.width/r.width),
+    y:(e.clientY-r.top)*(c.height/r.height)
+  };
+}
+
+$('cropCanvas').addEventListener('pointerdown',e=>{
+  e.preventDefault();
+  $('cropCanvas').setPointerCapture(e.pointerId);
+  dragStart=getCanvasPos(e);
+  cropRect={x:dragStart.x,y:dragStart.y,w:0,h:0};
+  drawCrop();
+});
+$('cropCanvas').addEventListener('pointermove',e=>{
+  if(!dragStart)return;
+  const p=getCanvasPos(e);
+  cropRect={
+    x:Math.min(dragStart.x,p.x),
+    y:Math.min(dragStart.y,p.y),
+    w:Math.abs(p.x-dragStart.x),
+    h:Math.abs(p.y-dragStart.y)
+  };
+  drawCrop();
+});
+$('cropCanvas').addEventListener('pointerup',()=>{dragStart=null});
+$('cropCanvas').addEventListener('pointercancel',()=>{dragStart=null});
+
+function cropToBase64(useFull=false,max=1600){
+  const rx=useFull||!cropRect||cropRect.w<10?0:cropRect.x;
+  const ry=useFull||!cropRect||cropRect.h<10?0:cropRect.y;
+  const rw=useFull||!cropRect||cropRect.w<10?$('cropCanvas').width:cropRect.w;
+  const rh=useFull||!cropRect||cropRect.h<10?$('cropCanvas').height:cropRect.h;
+
+  const cView=$('cropCanvas');
+  const scaleX=cropImg.width/cView.width;
+  const scaleY=cropImg.height/cView.height;
+  const sx=rx*scaleX,sy=ry*scaleY,sw=rw*scaleX,sh=rh*scaleY;
+
+  const outScale=Math.min(1,max/Math.max(sw,sh));
+  const out=document.createElement('canvas');
+  out.width=Math.round(sw*outScale);
+  out.height=Math.round(sh*outScale);
+  const ctx=out.getContext('2d');
+
+  // 薄い影（非点灯7セグ）を飛ばすコントラスト強調
+  ctx.filter='contrast(1.35) brightness(1.05)';
+  ctx.drawImage(cropImg,sx,sy,sw,sh,0,0,out.width,out.height);
+  return out.toDataURL('image/jpeg',0.92).split(',')[1];
+}
+
+$('bCropCancel').onclick=()=>{$('cropDlg').close()};
+$('bCropAll').onclick=()=>{$('cropDlg').close();runRead(true)};
+$('bCropOk').onclick=()=>{$('cropDlg').close();runRead(false)};
+
+async function runRead(useFull){
+  const base64=cropToBase64(useFull);
+  const pv=$('pv');
+  pv.src='data:image/jpeg;base64,'+base64;
+  pv.style.display='block';
+
   msg('読み取り中…','warn');
   try{
-    const v=await readWithAI(file);
+    const v=await readWithAI(base64);
     $('sys').value=v.sys??'';$('dia').value=v.dia??'';$('pul').value=v.pulse??'';
     const bad=!(v.sys&&v.dia&&v.pulse)||v.sys<=v.dia||v.sys>260||v.dia<30;
     msg(bad?'読み取りに不安があります。写真と見比べて数値を確認・修正してください。':'読み取り完了。写真と数値を確認して「記録する」を押してください。',bad?'warn':'ok');
   }catch(e){
     msg(e.message==='NOKEY'?'自動読み取りには設定でAPIキーが必要です。日時は自動入力済み。数値は写真を見て入力してください。':'自動読み取りに失敗: '+e.message+'(数値は手入力できます)',e.message==='NOKEY'?'warn':'err');
   }
+}
+
+async function onPhoto(file){
+  if(!file)return;
+  const dt=await photoDate(file);$('d').value=dt.d;$('t').value=dt.t;
+  const u=URL.createObjectURL(file),im=new Image();
+  im.onload=()=>{
+    URL.revokeObjectURL(u);
+    cropImg=im;
+    const c=$('cropCanvas'),maxW=800,s=Math.min(1,maxW/im.width);
+    c.width=Math.round(im.width*s);
+    c.height=Math.round(im.height*s);
+    cropRect=null;
+    drawCrop();
+    $('cropDlg').showModal();
+  };
+  im.src=u;
 }
 $('fCam').onchange=e=>{onPhoto(e.target.files[0]);e.target.value=''};
 $('fLib').onchange=e=>{onPhoto(e.target.files[0]);e.target.value=''};
